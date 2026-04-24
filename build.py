@@ -23,9 +23,10 @@ import httpx
 from dotenv import load_dotenv
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-# The MBTA API key lives in data-collection/.env (existing convention).
-load_dotenv(REPO_ROOT / "data-collection" / ".env")
 DB_DIR = REPO_ROOT / "db"
+# Look for MBTA_API_KEY first in db/.env, then fall back to data-collection/.env.
+load_dotenv(DB_DIR / ".env")
+load_dotenv(REPO_ROOT / "data-collection" / ".env")
 DB_PATH = Path(os.environ.get("MBTA_DB_PATH", DB_DIR / "data" / "mbta.duckdb"))
 SCHEMA_PATH = DB_DIR / "schema.sql"
 EXPORTS_DIR = REPO_ROOT / "exports"
@@ -38,10 +39,16 @@ GLOB_PATTERN = str(EXPORTS_DIR / "results_*.csv.gz")
 # snapshots and cast timestamps to America/New_York local time.
 TZ_CAST = "timezone('America/New_York', CAST({col} AS TIMESTAMPTZ))"
 
+# Explicit CSV column types. trip_id in particular must be VARCHAR — ADDED-*
+# values break the auto-detected BIGINT when a sample happens to be all-numeric.
 TABLES = {
     "trips": {
         "token": "trips",
         "pk": "trip_id",
+        "csv_types": {
+            "trip_id": "VARCHAR", "route_id": "VARCHAR", "headsign": "VARCHAR",
+            "direction_id": "INTEGER", "fetched_at": "VARCHAR",
+        },
         "select": (
             "trip_id, route_id, headsign, direction_id, "
             + TZ_CAST.format(col="fetched_at") + " AS fetched_at"
@@ -50,11 +57,16 @@ TABLES = {
     "prediction_trips": {
         "token": "prediction_trips",
         "pk": "prediction_id",
+        "csv_types": {"prediction_id": "VARCHAR", "trip_id": "VARCHAR"},
         "select": "prediction_id, trip_id",
     },
     "arrivals": {
         "token": "arrivals",
         "pk": "prediction_id",
+        "csv_types": {
+            "prediction_id": "VARCHAR", "trip_id": "VARCHAR", "stop_id": "VARCHAR",
+            "resolved_at": "VARCHAR", "resolution_type": "VARCHAR",
+        },
         "select": (
             "prediction_id, trip_id, stop_id, "
             + TZ_CAST.format(col="resolved_at") + " AS resolved_at, "
@@ -64,6 +76,12 @@ TABLES = {
     "prediction_snapshots": {
         "token": "prediction_snapshots",
         "pk": "(prediction_id, recorded_at)",
+        "csv_types": {
+            "prediction_id": "VARCHAR", "stop_id": "VARCHAR", "stop_sequence": "INTEGER",
+            "predicted_time": "VARCHAR", "schedule_relationship": "VARCHAR",
+            "recorded_at": "VARCHAR", "active_alert_count": "INTEGER",
+            "max_alert_severity": "INTEGER",
+        },
         "select": (
             "prediction_id, stop_id, stop_sequence, "
             + TZ_CAST.format(col="predicted_time") + " AS predicted_time, "
@@ -140,11 +158,12 @@ def load_file(con, table: str, path: Path) -> int:
 
     # DuckDB's read_csv_auto handles gzip transparently.
     # ON CONFLICT DO NOTHING relies on the PRIMARY KEY declared in schema.sql.
+    types_struct = "{" + ", ".join(f"'{c}': '{t}'" for c, t in cfg["csv_types"].items()) + "}"
     con.execute(
         f"""
         INSERT INTO {raw_table} ({cols})
         SELECT {cfg['select']}
-        FROM read_csv_auto(?, header=TRUE, AUTO_DETECT=TRUE)
+        FROM read_csv(?, header=TRUE, types={types_struct})
         ON CONFLICT DO NOTHING
         """,
         [str(path)],
