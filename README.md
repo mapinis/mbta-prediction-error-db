@@ -1,4 +1,4 @@
-# Local analytics DB
+# Local DB
 
 DuckDB store built from `exports/*.csv.gz`. Shared by the dashboard
 (`../dashboard/`) and future model-training code. See the project design doc
